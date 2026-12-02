@@ -1,6 +1,7 @@
 import { Job, Queue, UnrecoverableError } from 'bullmq';
 import { onOrderPaid } from '../services/orders/onOrderPaid';
 import { runDeploy, EXIT_BUSY } from '../utils/rebuildStorefront';
+import { refreshAppleRelayRanges } from '../services/analytics/relayGeo';
 import {
   refreshStarshipitTracking,
   checkStarshipitDuplicateLabels,
@@ -54,6 +55,7 @@ export const MAINTENANCE_JOBS: Record<string, () => Promise<unknown>> = {
   'abandoned-reminders': sendAbandonedCheckoutReminders,
   'cancel-unpaid-orders': cancelUnpaidBankOrders,
   'payment-reminders': sendBankPaymentReminders,
+  'apple-relay-ranges': refreshAppleRelayRanges,
 };
 
 /** maintenance: scheduled jobs, dispatched by job name. */

@@ -30,6 +30,9 @@ const SCHEDULES: Array<{ id: keyof typeof MAINTENANCE_JOBS; env: string; extraCh
   { id: 'cancel-unpaid-orders', env: 'UNPAID_ORDER_CANCEL_CRON', defaultPattern: '20 * * * *' },
   // On by default: one "final reminder" payment email per unpaid bank transfer / PayID order
   { id: 'payment-reminders', env: 'PAYMENT_REMINDER_CRON', defaultPattern: '*/15 * * * *' },
+  // On by default: daily copy of Apple's Private Relay location list (exact location for iPhone
+  // visitors using Private Relay; "off" disables)
+  { id: 'apple-relay-ranges', env: 'APPLE_RELAY_RANGES_CRON', defaultPattern: '15 4 * * *' },
 ];
 
 /** Schedules of removed jobs (the retired TagadaPay product sync): cleared from Redis so a stale schedule left on a server never fires without a handler. Harmless no-op once gone. */

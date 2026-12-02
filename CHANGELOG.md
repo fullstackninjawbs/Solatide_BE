@@ -57,6 +57,14 @@ commit is still shown.
   so no address check could have caught it). Needs a storefront rebuild.
 
 ### Fixed
+- Visitor location: iPhone visitors using Apple iCloud Private Relay could show in the wrong
+  country (e.g. a visitor in Melbourne shown as Pago Pago, American Samoa). The free location
+  database gives whole blocks of Apple relay addresses one location; Apple publishes the exact
+  location of each relay address. The server now keeps a copy of Apple's list (downloaded on first
+  use and daily at 04:15) and uses it first. As a second check, if the location database's country
+  contradicts the visitor's device time zone (VPNs, other relays), the time zone's country is used
+  (shown as "approximate"). Applies to live view, the visitor panel, orders and future reports;
+  visits recorded before the update keep their old location. No visitor IP is stored or sent out.
 - Address check: an address with two different suburbs or postcodes (e.g. "Kelmscott 6111" in the
   street line and "Armadale 6112" in the suburb fields, order SLT1769508B) offered a one-click
   "Suggested fix" that put the leftover suburb in as an extra address line. Conflicting addresses,

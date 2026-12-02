@@ -18,7 +18,7 @@ import AnalyticsEvent, { BROWSER_EVENT_TYPES, CheckoutStage } from '../../models
 import { AnalyticsSession, AnalyticsVisitor, CheckoutSession } from '../../models/analyticsSession.model';
 import { parseUserAgent } from './device';
 import { classifyTrafficSource } from './trafficSource';
-import { lookupIp, GeoLocation } from './geo';
+import { lookupIp, chooseLocation } from './geo';
 import { CHECKOUT_ABANDON_MS } from './config';
 import { publishSessionUpdate } from './live/publish';
 
@@ -182,12 +182,9 @@ const SITE_HOSTS = [
   ...[process.env.CLIENT_URL, process.env.ADMIN_URL].map((u) => { try { return u ? new URL(u).hostname.replace(/^www\./, '') : ''; } catch { return ''; } }),
 ].filter(Boolean);
 
-/** Location for a visit: server-side IP lookup first, else the browser's timezone guess. */
+/** Location for a visit: server-side IP lookup, checked against the browser's time zone (see chooseLocation). */
 async function resolveGeo(ip: string | undefined, browser: CleanBatch['context']['location']) {
-  const ipGeo: GeoLocation | null = await lookupIp(ip);
-  if (ipGeo) return { ...ipGeo, method: 'ip' };
-  if (browser?.country) return { country: browser.country, countryCode: '', region: browser.region || '', city: browser.city || '', method: 'browser' };
-  return undefined;
+  return chooseLocation(await lookupIp(ip), browser);
 }
 
 export interface CollectResult { stored: number; duplicates: number; sessionCreated: boolean }

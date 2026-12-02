@@ -8,6 +8,7 @@
  */
 import fs from 'fs';
 import maxmind, { CityResponse, Reader } from 'maxmind';
+import { lookupRelayIp } from './relayGeo';
 
 export interface GeoLocation {
   country: string;
@@ -15,6 +16,9 @@ export interface GeoLocation {
   region: string;
   city: string;
 }
+
+/** Where an IP location came from: Apple's Private Relay list (exact per relay IP) or the GeoIP database. */
+export interface IpLocation extends GeoLocation { source: 'apple_relay' | 'geoip' }
 
 let reader: Reader<CityResponse> | null = null;
 let opening: Promise<void> | null = null;
@@ -47,9 +51,12 @@ export function normaliseIp(ip: unknown): string {
   return s.startsWith('::ffff:') ? s.slice(7) : s;
 }
 
-export async function lookupIp(ip: unknown): Promise<GeoLocation | null> {
+export async function lookupIp(ip: unknown): Promise<IpLocation | null> {
   const addr = normaliseIp(ip);
   if (!addr || PRIVATE_IP.test(addr) || !maxmind.validate(addr)) return null;
+  // Apple Private Relay IPs first: the GeoIP database can place them in the wrong country
+  const relay = await lookupRelayIp(addr).catch(() => null);
+  if (relay) return { ...relay, source: 'apple_relay' };
   await open();
   if (!reader) return null;
   try {
@@ -60,10 +67,34 @@ export async function lookupIp(ip: unknown): Promise<GeoLocation | null> {
       countryCode: r.country.iso_code || '',
       region: r.subdivisions?.[0]?.names?.en || '',
       city: r.city?.names?.en || '',
+      source: 'geoip',
     };
   } catch {
     return null;
   }
+}
+
+/**
+ * Final location for a visit or order: the IP lookup, with the browser's time zone as a check.
+ *
+ * - Apple Private Relay list: trusted (Apple's own location for that relay IP).
+ * - GeoIP database: used, unless the browser's time zone points to a different country. That
+ *   happens with VPNs and relays the database places wrongly (e.g. an iPhone in Melbourne shown in
+ *   American Samoa); the device's own time zone is then the better answer for the country.
+ * - No IP match: the browser's time zone guess.
+ */
+export function chooseLocation(
+  ipGeo: IpLocation | null,
+  browser?: { country?: string; region?: string; city?: string } | null
+): (GeoLocation & { method: 'ip' | 'browser' }) | undefined {
+  const fromBrowser = () => ({ country: browser!.country!, countryCode: '', region: browser!.region || '', city: browser!.city || '', method: 'browser' as const });
+  if (ipGeo) {
+    const { source, ...geo } = ipGeo;
+    const conflicts = !!browser?.country && browser.country.trim().toLowerCase() !== geo.country.trim().toLowerCase();
+    if (source === 'geoip' && conflicts) return fromBrowser();
+    return { ...geo, method: 'ip' };
+  }
+  return browser?.country ? fromBrowser() : undefined;
 }
 
 /** Test helper: forget the opened database (the next lookup re-reads GEOIP_DB_PATH). */
