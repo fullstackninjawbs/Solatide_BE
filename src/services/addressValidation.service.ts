@@ -1,11 +1,143 @@
 import axios from 'axios';
-import Order, { IOrder, IAddressObj } from '../models/order.model';
-import config from '../config';
+import Order, { IAddressObj } from '../models/order.model';
 
 /**
  * Service to handle Google Address Validation.
  * API Docs: https://developers.google.com/maps/documentation/address-validation/
  */
+
+export interface AddressAssessment {
+  isValid: boolean;
+  needsReview: boolean;
+  validationMessage: string;
+  /** Only set when a one-click correction is safe (see assessAddress). */
+  suggestedAddress: Record<string, string> | null;
+  /**
+   * Soft hint (never blocks a label): Google placed the address on one unit of a building with
+   * several units, but no unit / apartment number was entered.
+   */
+  possibleMissingUnit: boolean;
+}
+
+const MISSING_LABEL: Record<string, string> = {
+  street_number: 'house/street number',
+  route: 'street name',
+  locality: 'city/suburb',
+  administrative_area_level_1: 'state/province',
+  postal_code: 'ZIP/postal code',
+  country: 'country',
+  subpremise: 'apartment/unit number',
+};
+
+// Google shortens street types and state names ("Court" -> "Ct", "Western Australia" -> "WA").
+// Those are the same address, so they must never count as a "correction".
+const STREET_WORDS: Record<string, string> = {
+  street: 'st', road: 'rd', avenue: 'ave', av: 'ave', drive: 'dr', court: 'ct', place: 'pl',
+  crescent: 'cres', parade: 'pde', highway: 'hwy', lane: 'ln', terrace: 'tce', boulevard: 'blvd',
+  close: 'cl', circuit: 'cct', grove: 'gr', square: 'sq', esplanade: 'esp', way: 'way',
+  north: 'n', south: 's', east: 'e', west: 'w', unit: '', apartment: '', apt: '', flat: '',
+};
+const STATE_NAMES: Record<string, string> = {
+  'new south wales': 'nsw', victoria: 'vic', queensland: 'qld', 'western australia': 'wa',
+  'south australia': 'sa', tasmania: 'tas', 'australian capital territory': 'act', 'northern territory': 'nt',
+};
+const words = (s?: string) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const normStreet = (lines: Array<string | undefined>) =>
+  words(lines.filter(Boolean).join(' ')).split(' ').map((w) => (w in STREET_WORDS ? STREET_WORDS[w] : w)).filter(Boolean).join(' ');
+const normState = (s?: string) => STATE_NAMES[words(s)] ?? words(s);
+
+/**
+ * Decide what the admin sees for one Google result. Pure (no DB, no network) so it is unit tested.
+ *
+ * The rule the client asked for: a one-click "Suggested fix" is only offered when Google's answer
+ * is clean. If the address contains conflicting information (e.g. two different suburbs or
+ * postcodes) or Google changed the suburb, the order is flagged for manual review instead, because
+ * applying Google's version could make the address less accurate.
+ */
+export function assessAddress(address: Partial<IAddressObj>, result: any): AddressAssessment {
+  const comps: any[] = (result?.address?.addressComponents || []).filter((c: any) => {
+    const t = c?.componentName?.text;
+    return t && t.toLowerCase() !== 'undefined';
+  });
+  const verdict = result?.verdict || {};
+  const text = (c: any) => String(c.componentName.text);
+
+  const unexpected = comps.filter((c) => c.unexpected);
+  const suspicious = comps.filter((c) => c.confirmationLevel === 'UNCONFIRMED_AND_SUSPICIOUS');
+  const localities = [...new Set(comps.filter((c) => c.componentType === 'locality').map(text))];
+  const postcodes = [...new Set(comps.filter((c) => c.componentType === 'postal_code').map(text))];
+  const localityReplaced = comps.find((c) => c.componentType === 'locality' && c.replaced);
+  const postcodeReplaced = comps.some((c) => c.componentType === 'postal_code' && c.replaced);
+  const missing: string[] = result?.address?.missingComponentTypes || [];
+  const hasUnit = comps.some((c) => c.componentType === 'subpremise');
+  const googleWantsUnit = !hasUnit && (missing.includes('subpremise') || verdict.possibleNextAction === 'CONFIRM_ADD_SUBPREMISES');
+
+  // Two suburbs or two postcodes in one address: Google cannot know which one is right.
+  const conflicting = localities.length > 1 || postcodes.length > 1;
+
+  const messages: string[] = [];
+  if (conflicting) {
+    const parts = [
+      localities.length > 1 ? `suburbs ${localities.map((l) => `"${l}"`).join(' and ')}` : '',
+      postcodes.length > 1 ? `postcodes ${postcodes.map((p) => `"${p}"`).join(' and ')}` : '',
+    ].filter(Boolean);
+    messages.push(`This address contains two different ${parts.join(' and ')}. Please check with the customer which is correct and edit the address manually.`);
+  } else if (localityReplaced) {
+    messages.push(`The suburb "${address.city || ''}" does not match the street and postcode (Google found "${text(localityReplaced)}"). Please check it manually.`);
+  }
+  // Out-of-place details that are not already explained by the conflict above.
+  const otherUnexpected = conflicting ? unexpected.filter((c) => !['locality', 'postal_code'].includes(c.componentType)) : unexpected;
+  if (otherUnexpected.length) {
+    messages.push(`The following details seem incorrect or out of place: "${[...new Set(otherUnexpected.map(text))].join(', ')}".`);
+  }
+  if (suspicious.length && !conflicting) {
+    messages.push(`Could not verify: "${[...new Set(suspicious.map(text))].join(', ')}".`);
+  }
+  if (postcodeReplaced && !conflicting && !localityReplaced) {
+    messages.push('The postcode does not match the suburb; the suggested address has the corrected postcode.');
+  }
+  const missingLabels = missing.map((t) => MISSING_LABEL[t]).filter(Boolean);
+  if (missingLabels.length) messages.push(`Please add the missing ${missingLabels.join(', ')}.`);
+  else if (googleWantsUnit) messages.push('This address looks like a building with several units, but no apartment/unit number was entered.');
+
+  const needsReview = conflicting || !!localityReplaced || unexpected.length > 0 || suspicious.length > 0
+    || postcodeReplaced || missing.length > 0 || googleWantsUnit;
+
+  // A one-click fix is only safe when Google's own answer is unambiguous.
+  let suggestedAddress: Record<string, string> | null = null;
+  const pa = result?.address?.postalAddress;
+  const safeToSuggest = needsReview && pa && !conflicting && !localityReplaced && !unexpected.length && !suspicious.length
+    && (pa.addressLines?.length || 0) <= 2;
+  if (safeToSuggest) {
+    const candidate = {
+      street1: pa.addressLines?.[0] || '',
+      street2: pa.addressLines?.[1] || '',
+      city: pa.locality || '',
+      state: pa.administrativeArea || '',
+      zip: pa.postalCode || '',
+      country: pa.regionCode || '',
+    };
+    // Only a real correction, never the same address in Google's spelling.
+    const isDifferent =
+      normStreet([candidate.street1, candidate.street2]) !== normStreet([address.street1, address.street2]) ||
+      words(candidate.city) !== words(address.city) ||
+      normState(candidate.state) !== normState(address.state) ||
+      words(candidate.zip) !== words(address.zip);
+    if (isDifferent && candidate.street1) suggestedAddress = candidate;
+  }
+
+  const placedOnUnit = verdict.geocodeGranularity === 'SUB_PREMISE' || (result?.geocode?.placeTypes || []).includes('subpremise');
+  const possibleMissingUnit = !hasUnit && !googleWantsUnit && placedOnUnit;
+
+  return {
+    isValid: !needsReview,
+    needsReview,
+    validationMessage: messages.join(' ') || 'Address is valid',
+    suggestedAddress,
+    possibleMissingUnit,
+  };
+}
+
 export class AddressValidationService {
   /**
    * Validates the given order's shipping address using the Google Address Validation API.
@@ -37,26 +169,15 @@ export class AddressValidationService {
         return;
       }
 
-      // Prepare Google API request body
-      const addressLines = [
-        address.street1,
-        address.street2
-      ].filter(Boolean) as string[];
-
       const payload = {
         address: {
           regionCode: address.country || 'AU', // Default to Australia if missing
           locality: address.city,
           administrativeArea: address.state,
           postalCode: address.zip,
-          addressLines: addressLines
+          addressLines: [address.street1, address.street2].filter(Boolean) as string[],
         }
       };
-
-
-      console.log(payload)
-
-      console.log(`[AddressValidationService] Validating address for Order ${orderId}...`);
 
       const response = await axios.post(
         `https://addressvalidation.googleapis.com/v1:validateAddress?key=${apiKey}`,
@@ -68,137 +189,20 @@ export class AddressValidationService {
         throw new Error('No result returned from Google Address Validation API.');
       }
 
-      // Determine validation status based on verdict
-      const verdict = result.verdict;
+      const assessment = assessAddress(address, result);
 
-      let isValid = true;
-      let needsReview = false;
-      let reasons: string[] = [];
+      // The customer's address is not written to the logs (personal data); the order holds the details.
+      console.log(`[AddressValidationService] Order ${orderId}: needsReview=${assessment.needsReview}` +
+        ` possibleMissingUnit=${assessment.possibleMissingUnit} nextAction=${result.verdict?.possibleNextAction || '-'}`);
 
-      // 1. (Removed: Unconfirmed components check)
-      // 2. (Removed: Granularity / Not fully confirmed check)
-
-      // 3. Inspect individual components for serious replacements/inferences (ignore benign formatting)
-      const unexpectedComponents: string[] = [];
-      const suspiciousComponents: string[] = [];
-      let postcodeReplaced = false;
-
-      if (result.address && result.address.addressComponents) {
-        for (const comp of result.address.addressComponents) {
-          const type = comp.componentType;
-          const text = comp.componentName?.text;
-          if (!text || text.toLowerCase() === 'undefined') continue;
-
-          if (comp.unexpected) {
-            needsReview = true;
-            isValid = false;
-            unexpectedComponents.push(text);
-          }
-
-          if (comp.confirmationLevel === 'UNCONFIRMED_AND_SUSPICIOUS') {
-            needsReview = true;
-            isValid = false;
-            suspiciousComponents.push(text);
-          }
-
-          // Flag if postcode was replaced by a completely different one (ignore inferred as it's a helpful correction)
-          if (type === 'postal_code' && comp.replaced) {
-            needsReview = true;
-            isValid = false;
-            postcodeReplaced = true;
-          }
-        }
-      }
-
-      // 4. Missing required components
-      const missingComponents: string[] = [];
-      const missingComponentsMap: Record<string, string> = {
-        street_number: 'house/street number',
-        route: 'street name',
-        locality: 'city/suburb',
-        administrative_area_level_1: 'state/province',
-        postal_code: 'ZIP/postal code',
-        country: 'country',
-        subpremise: 'apartment/unit number'
-      };
-
-      if (result.address && result.address.missingComponentTypes && result.address.missingComponentTypes.length > 0) {
-        needsReview = true;
-        isValid = false;
-        for (const t of result.address.missingComponentTypes) {
-          const mapped = missingComponentsMap[t];
-          if (mapped) missingComponents.push(mapped);
-        }
-      }
-
-      // Build clean user-centric validation message
-      const messages: string[] = [];
-      if (unexpectedComponents.length > 0) {
-        const uniqueUnexpected = Array.from(new Set(unexpectedComponents));
-        messages.push(`The following details seem incorrect or out of place: "${uniqueUnexpected.join(', ')}".`);
-      }
-      if (suspiciousComponents.length > 0) {
-        const uniqueSuspicious = Array.from(new Set(suspiciousComponents));
-        messages.push(`Could not verify: "${uniqueSuspicious.join(', ')}".`);
-      }
-      if (postcodeReplaced) {
-        messages.push('The postal code was incorrect and has been updated.');
-      }
-      if (missingComponents.length > 0) {
-        messages.push(`Please add the missing ${missingComponents.join(', ')}.`);
-      }
-
-      const validationMessage = messages.join(' ') || 'Address is valid';
-
-      // Format suggested address from google response
-      let suggestedAddress: any = null;
-      if (result.address && result.address.postalAddress) {
-        const pa = result.address.postalAddress;
-        const candidate = {
-          street1: pa.addressLines?.[0] || '',
-          street2: pa.addressLines?.[1] || '',
-          city: pa.locality || '',
-          state: pa.administrativeArea || '',
-          zip: pa.postalCode || '',
-          country: pa.regionCode || ''
-        };
-
-        // Only use the suggestion if it differs from the original in at least one meaningful field.
-        // If Google just echoes back the same garbage address, we don't want to show it as a "correction".
-        const normalize = (s?: string) => (s || '').trim().toLowerCase();
-        const isDifferent =
-          normalize(candidate.street1) !== normalize(address.street1) ||
-          normalize(candidate.city) !== normalize(address.city) ||
-          normalize(candidate.state) !== normalize(address.state) ||
-          normalize(candidate.zip) !== normalize(address.zip);
-
-        if (isDifferent && candidate.street1) {
-          suggestedAddress = candidate;
-        }
-        // If not meaningfully different, leave suggestedAddress as null — no point showing the same address as a "correction"
-      }
-
-
-      // Add detailed debug logs
-      console.log(`\n[AddressValidationService] DEBUG for Order ${orderId}:`);
-      console.log(`- Original Address: ${JSON.stringify(address)}`);
-      console.log(`- Google Formatted Address: ${result.address?.postalAddress?.addressLines?.join(', ') || 'N/A'}`);
-      console.log(`- Google Verdict: ${JSON.stringify(verdict)}`);
-      console.log(`- needsReview evaluated to: ${needsReview}. Reasons: ${validationMessage}\n`);
-
-      // Update order
       order.addressValidation = {
-        isValid,
-        needsReview,
-        validationMessage,
-        suggestedAddress, // Always save for reference
+        ...assessment,
+        suggestedAddress: assessment.suggestedAddress || undefined,
         googleResponse: result,
         checkedAt: new Date()
       };
 
       await order.save({ validateBeforeSave: false });
-
-      console.log(`[AddressValidationService] Validation complete for Order ${orderId}. Needs Review: ${needsReview}`);
 
     } catch (error: any) {
       console.error(`[AddressValidationService] Error validating address for Order ${orderId}:`, error?.response?.data || error.message);

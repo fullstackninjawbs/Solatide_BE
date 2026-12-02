@@ -46,7 +46,25 @@ commit is still shown.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+- Order page: "Possible missing unit number" note when Google places the address on one unit of a
+  building with several units (apartments, towers) and no unit number was entered. A hint only; it
+  never blocks a shipping label. (Google does not report missing unit numbers for Australian
+  addresses directly, so this cannot catch every case.)
+- Checkout (Order Request and Bank Transfer): the second address box is now "Apartment, unit, suite,
+  etc. (optional)" with the hint "Live in an apartment or unit? Please include your unit number.",
+  so customers are reminded to add their unit number (Google confirmed order SLT4456187B as a house,
+  so no address check could have caught it). Needs a storefront rebuild.
+
+### Fixed
+- Address check: an address with two different suburbs or postcodes (e.g. "Kelmscott 6111" in the
+  street line and "Armadale 6112" in the suburb fields, order SLT1769508B) offered a one-click
+  "Suggested fix" that put the leftover suburb in as an extra address line. Conflicting addresses,
+  and addresses where Google changed the suburb, are now flagged for manual review with a clear
+  message and no one-click fix. A one-click fix is only offered when Google's answer is clean
+  (e.g. only the postcode is wrong); spelling differences like "Court"/"Ct" or "Western
+  Australia"/"WA" no longer count as corrections.
+- Address check no longer writes customers' addresses to the server log.
 
 ---
 

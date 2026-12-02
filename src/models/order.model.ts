@@ -255,6 +255,8 @@ export interface IOrder extends mongoose.Document {
     needsReview: boolean;
     validationMessage?: string;
     suggestedAddress?: any;
+    /** Soft hint: Google placed the address on one unit of a multi-unit building but no unit was entered. Never blocks a label. */
+    possibleMissingUnit?: boolean;
     googleResponse?: any;
     checkedAt?: Date;
   };
@@ -533,6 +535,7 @@ const orderSchema = new mongoose.Schema<IOrder>(
       needsReview: { type: Boolean },
       validationMessage: { type: String },
       suggestedAddress: { type: mongoose.Schema.Types.Mixed },
+      possibleMissingUnit: { type: Boolean },
       googleResponse: { type: mongoose.Schema.Types.Mixed },
       checkedAt: { type: Date }
     },

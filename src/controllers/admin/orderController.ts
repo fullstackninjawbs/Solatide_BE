@@ -479,6 +479,7 @@ export const updateOrder = catchAsync(async (req: Request, res: Response, next: 
         {
           $set: {
             'addressValidation.needsReview': false,
+            'addressValidation.possibleMissingUnit': false,
             'addressValidation.validationMessage': '',
             'addressValidation.status': 'confirmed'
           },
